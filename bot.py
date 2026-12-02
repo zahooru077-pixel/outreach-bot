@@ -2,7 +2,7 @@
 # Runs on GitHub Actions. Each run: top up leads from the NPI list, write a personal line with Groq,
 # send up to PER_RUN emails through Gmail, log each send to the tracker sheet.
 # Sends only between 18:30 and 08:00 Lahore time, at most DAILY_CAP per window.
-import os, re, json, csv, time, random, hashlib, smtplib, datetime, html as H, concurrent.futures as cf
+import os, re, sys, json, csv, time, random, hashlib, smtplib, imaplib, email as EML, datetime, traceback, html as H, concurrent.futures as cf
 from email.message import EmailMessage
 import requests
 import probe_lib as P
@@ -11,16 +11,42 @@ PER_RUN = int(os.environ.get('PER_RUN', 25))
 DAILY_CAP = int(os.environ.get('DAILY_CAP', 400))
 GAP = (45, 75)                      # seconds between emails
 FROM = os.environ.get('GMAIL_USER', 'zahooru077@gmail.com')
-APP_PW = os.environ['GMAIL_APP_PASSWORD']
-GROQ = os.environ['GROQ_API_KEY']
+APP_PW = os.environ.get('GMAIL_APP_PASSWORD', '').replace(' ', '')
+GROQ = os.environ.get('GROQ_API_KEY', '')
 SHEET_URL = os.environ.get('SHEET_WEBHOOK', '')
 SHEET_KEY = os.environ.get('SHEET_SECRET', '')
 PK = datetime.timezone(datetime.timedelta(hours=5))
 D = 'data/'
+T0 = time.time()
+BUDGET = int(os.environ.get('BUDGET_MIN', 36)) * 60   # stop sending before GitHub's job timeout
+GROQ_MODELS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant']
+FATAL = []
+
+def alert(msg):
+    # Problems show up three ways: the run log, a red 'BOT ALERT' row in the tracker, and (via exit code) GitHub's failure email.
+    print('ALERT', msg, flush=True); FATAL.append(msg)
+    try:
+        if SHEET_URL:
+            requests.post(SHEET_URL, timeout=30, json={'secret': SHEET_KEY, 'practice': 'BOT ALERT', 'email': '', 'version': '',
+                'subject': str(msg)[:300], 'status': 'Bot error', 'date': datetime.datetime.now(PK).date().isoformat(), 'followup': ''})
+    except Exception: pass
 
 def hsh(e): return hashlib.sha256(e.strip().lower().encode()).hexdigest()[:16]
-sent = set(open(D + 'sent_hashes.txt').read().split())
-stats = json.load(open(D + 'stats.json')) if os.path.exists(D + 'stats.json') else {}
+def load(p, dflt):
+    try: return json.load(open(D + p))
+    except Exception: return dflt
+sent = set(open(D + 'sent_hashes.txt').read().split()) if os.path.exists(D + 'sent_hashes.txt') else set()
+stats = load('stats.json', {})
+queue = []
+
+def save_state():
+    # written after every single send, so a crash or timeout can never cause a resend
+    json.dump(dict(sorted(stats.items())[-14:]), open(D + 'stats.json', 'w'))
+    open(D + 'sent_hashes.txt', 'w').write('\n'.join(sorted(sent)) + '\n')
+    with open(D + 'queue.jsonl', 'w') as f:
+        for q in queue: f.write(json.dumps(q) + '\n')
+    open(D + 'heartbeat.txt', 'w').write(datetime.datetime.now(PK).isoformat() + '\n')   # keeps the repo active so GitHub never disables the schedule
+
 
 # ---------- sending window ----------
 now = datetime.datetime.now(PK)
@@ -69,20 +95,25 @@ Return JSON only: {{"fit": true/false, "line": "...", "subject": "..."}}
 fit=false if this is not an outpatient/residential mental health or addiction treatment provider that bills insurance, or if it is a hospital, school, government body, or a billing company.
 line: one natural sentence (max 30 words) showing you looked at their site, e.g. "I came across X and saw that you offer ...". Plain, warm, specific. No praise words like amazing. No links, no prices, no word "free", no mention of location of the sender or remote work.
 subject: max 9 words, clearly asks if they'd work with you on their billing, mentions the practice's short name. Not salesy."""
-    for _ in range(3):
-        try:
-            r = requests.post('https://api.groq.com/openai/v1/chat/completions', timeout=60,
-                headers={'Authorization': 'Bearer ' + GROQ},
-                json={'model': 'openai/gpt-oss-120b', 'temperature': 0.5, 'response_format': {'type': 'json_object'},
-                      'messages': [{'role': 'user', 'content': prompt}]})
-            if r.status_code == 429: time.sleep(30); continue
-            j = json.loads(r.json()['choices'][0]['message']['content'])
-            if not j.get('fit'): return None
-            line, subj = j['line'].strip(), j['subject'].strip()
-            if BANNED.search(line) or BANNED.search(subj) or len(line) > 260: return None
-            return line, subj
-        except Exception as e:
-            print('groq err', e, flush=True); time.sleep(5)
+    if not GROQ: return None
+    for model in GROQ_MODELS:
+        for _ in range(3):
+            try:
+                r = requests.post('https://api.groq.com/openai/v1/chat/completions', timeout=60,
+                    headers={'Authorization': 'Bearer ' + GROQ},
+                    json={'model': model, 'temperature': 0.5, 'response_format': {'type': 'json_object'},
+                          'messages': [{'role': 'user', 'content': prompt}]})
+                if r.status_code == 429: time.sleep(20); continue
+                if r.status_code in (400, 404) and 'model' in r.text.lower(): break      # model retired -> next model
+                if r.status_code == 401: alert('Groq key rejected (401). Replace GROQ_API_KEY in GitHub secrets.'); return 'DEAD'
+                if r.status_code >= 500: time.sleep(10); continue
+                j = json.loads(r.json()['choices'][0]['message']['content'])
+                if not j.get('fit'): return None
+                line, subj = str(j['line']).strip(), str(j['subject']).strip()
+                if BANNED.search(line) or BANNED.search(subj) or len(line) > 260 or not line or not subj: return None
+                return line, subj
+            except Exception as e:
+                print('groq err', model, e, flush=True); time.sleep(5)
     return None
 
 # ---------- lead finder (practice's own website, published emails only) ----------
@@ -114,9 +145,10 @@ def find_leads(n_orgs):
     sel, i = [], cur['state_idx']
     while len(sel) < n_orgs and any(by.values()):
         s = states[i % len(states)]; i += 1; sel += by[s][:3]; by[s] = by[s][3:]
-    cur['state_idx'] = i % max(1, len(states)); cur['done_npis'] += [r['npi'] for r in sel]
-    json.dump(cur, open(D + 'cursor.json', 'w'))
-    found = []
+    if len(rows) - len(sel) < 1500: alert(f'Lead list running low: about {len(rows) - len(sel)} NPI practices left to check. Add more to data/npi_targets.csv.')
+    if not sel: alert('Lead list is empty. No new practices to check.'); return []
+    cur['state_idx'] = i % max(1, len(states))
+    found, dead_sites = [], []
     with cf.ThreadPoolExecutor(30) as ex:
         for f in cf.as_completed([ex.submit(P.probe, r) for r in sel]):
             try:
@@ -128,21 +160,65 @@ def find_leads(n_orgs):
                 text = re.sub(r'\s+', ' ', H.unescape(re.sub(r'<script.*?</script>|<style.*?</style>|<[^>]+>', ' ', html_ or '', flags=re.S)))
                 found.append((x, b, text))
             except Exception: pass
-    leads = []
-    for x, (_, email, t), text in found:
+    leads, keep_for_later = [], set()
+    for k, (x, (_, email, t), text) in enumerate(found):
+        if time.time() - T0 > 14 * 60:               # leave time for sending; finish the rest next run
+            keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
         w = groq_write(x['org'], x['type'], text)
+        if w == 'DEAD': keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
         if not w: continue
         name = (x['official'] or '').split()
         greet = ('Hi ' + name[0].title()) if t in ('owner', 'billing') and name else 'Hi there'
         leads.append({'practice': x['org'].title(), 'email': email, 'greet': greet, 'version': KIND.get(x['type'], 'C'),
-                      'line': w[0], 'subject': w[1], 'state': x['state'], 'site': x['site']})
+                      'line': w[0], 'subject': w[1], 'state': x['state'], 'site': x['site'], 'npi': x['npi'], 'type': x['type'],
+                      'contact': (x['official'] or '').title(), 'title': x['title'] or ''})
+    cur['done_npis'] += [r['npi'] for r in sel if r['npi'] not in keep_for_later]
+    json.dump(cur, open(D + 'cursor.json', 'w'))
     print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), flush=True)
     return leads
 
-queue = [json.loads(l) for l in open(D + 'queue.jsonl')] if os.path.exists(D + 'queue.jsonl') else []
-queue = [q for q in queue if hsh(q['email']) not in sent]
-if len(queue) < 60:
-    queue += find_leads(int(os.environ.get('PROBE_N', 150)))
+# ---------- Gmail sync: never email anyone already emailed from this inbox (drip, manual, or bot) ----------
+SENT_FOLDERS = ['"[Gmail]/Sent Mail"', '"[Google Mail]/Sent Mail"']
+def gmail_sync():
+    seen_b = set(open(D + 'bounces_seen.txt').read().split()) if os.path.exists(D + 'bounces_seen.txt') else set()
+    try:
+        M = imaplib.IMAP4_SSL('imap.gmail.com', 993, timeout=60); M.login(FROM, APP_PW)
+    except Exception as e:
+        print('imap login failed', e, flush=True); return None
+    since = (datetime.date.today() - datetime.timedelta(days=4)).strftime('%d-%b-%Y')
+    added = 0
+    for box in SENT_FOLDERS:
+        try:
+            if M.select(box, readonly=True)[0] != 'OK': continue
+            _, ids = M.search(None, 'SINCE', since)
+            ids = ids[0].split()
+            for i in range(0, len(ids), 200):
+                _, data = M.fetch(b','.join(ids[i:i + 200]), '(BODY.PEEK[HEADER.FIELDS (TO CC)])')
+                for part in data:
+                    if isinstance(part, tuple):
+                        for a in re.findall(r'[\w.+%-]+@[\w.-]+\.\w+', part[1].decode('utf-8', 'ignore')):
+                            h = hsh(a)
+                            if h not in sent: sent.add(h); added += 1
+            break
+        except Exception as e: print('sent sync err', e, flush=True)
+    bounced = []
+    try:
+        M.select('INBOX', readonly=True)
+        _, ids = M.search(None, 'SINCE', since, 'FROM', 'mailer-daemon')
+        for i in ids[0].split():
+            if i.decode() in seen_b: continue
+            _, data = M.fetch(i, '(BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.4000>)')
+            txt = b' '.join(p[1] for p in data if isinstance(p, tuple)).decode('utf-8', 'ignore')
+            m = re.search(r'X-Failed-Recipients:\s*([^\s,]+)', txt, re.I) or re.search(r"wasn't delivered to\s+([\w.+%-]+@[\w.-]+)", txt) \
+                or re.search(r'Original-Recipient:.*?;\s*([\w.+%-]+@[\w.-]+)', txt, re.I)
+            if m: bounced.append(m.group(1).lower())
+            seen_b.add(i.decode())
+    except Exception as e: print('bounce scan err', e, flush=True)
+    try: M.logout()
+    except Exception: pass
+    open(D + 'bounces_seen.txt', 'w').write('\n'.join(sorted(seen_b)) + '\n')
+    print('gmail sync: added', added, 'already-emailed addresses; bounces', len(bounced), flush=True)
+    return bounced
 
 # ---------- send ----------
 def has_mx(dom):
@@ -161,34 +237,96 @@ def add_workdays(d, n=5):
 
 def log_sheet(rec):
     if not SHEET_URL: return
-    try: requests.post(SHEET_URL, json={**rec, 'secret': SHEET_KEY}, timeout=30)
-    except Exception as e: print('sheet err', e, flush=True)
+    for _ in range(3):
+        try:
+            r = requests.post(SHEET_URL, json={**rec, 'secret': SHEET_KEY}, timeout=30)
+            if r.text.strip() == 'ok': return
+            if r.text.strip() == 'no': print('sheet: secret mismatch, check SHEET_SECRET', flush=True); return
+        except Exception as e: print('sheet err', e, flush=True)
+        time.sleep(5)
 
-n = 0
-if allowed:
-    s = smtplib.SMTP_SSL('smtp.gmail.com', 465); s.login(FROM, APP_PW)
+class AuthDead(Exception): pass
+def smtp_open():
+    for k in range(4):
+        try:
+            s = smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=60); s.login(FROM, APP_PW); return s
+        except smtplib.SMTPAuthenticationError as e:
+            raise AuthDead(str(e))
+        except Exception as e:
+            print('smtp connect retry', k, e, flush=True); time.sleep(20 * (k + 1))
+    return None
+
+queue = [json.loads(l) for l in open(D + 'queue.jsonl') if l.strip()] if os.path.exists(D + 'queue.jsonl') else []
+
+def main():
+    global queue
+    if not APP_PW: alert('GMAIL_APP_PASSWORD secret is missing.'); return
+    bounced = sorted(set(gmail_sync() or []))
+    today = datetime.datetime.now(PK).date()
+    for b in (bounced or []):
+        sent.add(hsh(b))
+        log_sheet({'date': today.isoformat(), 'practice': '(bounce)', 'email': b, 'version': '', 'subject': 'Bounced - address does not exist',
+                   'status': 'Bounced', 'followup': '', 'source': 'bot'})
+    queue = [q for q in queue if q.get('email') and q.get('version') in vers and hsh(q['email']) not in sent]
+    save_state()
+    if not allowed: return
+    if len(queue) < 60:
+        try: queue += find_leads(int(os.environ.get('PROBE_N', 150)))
+        except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
+        save_state()
+    if not queue: alert('No leads in the queue to send.'); return
+    try: s = smtp_open()
+    except AuthDead as e:
+        alert('Gmail refused the app password (password changed or 2-Step turned off). Make a new app password and update GMAIL_APP_PASSWORD.'); return
+    if not s: alert('Could not reach Gmail SMTP after 4 tries; will retry next run.'); return
+    n = 0; fails = 0
     while queue and n < allowed:
-        lead = queue.pop(0)
-        if hsh(lead['email']) in sent or not has_mx(lead['email'].split('@')[1]): continue
-        subj, body = build(lead)
+        if time.time() - T0 > BUDGET: print('time budget reached, rest next run', flush=True); break
+        lead = queue[0]
+        if hsh(lead['email']) in sent or not has_mx(lead['email'].split('@')[1]):
+            queue.pop(0); continue
+        try: subj, body = build(lead)
+        except Exception as e:
+            print('build fail', lead.get('email'), e, flush=True); queue.pop(0); continue
         m = EmailMessage(); m['From'] = f'Usama Zahoor <{FROM}>'; m['To'] = lead['email']; m['Subject'] = subj; m.set_content(body)
         try:
             s.send_message(m)
-        except smtplib.SMTPException as e:
-            print('SEND FAIL', lead['email'], e, flush=True)
-            if any(k in str(e).lower() for k in ('limit', 'quota', 'rate', '550 5.4.5', '421')): print('STOP: Gmail limit'); break
+        except smtplib.SMTPRecipientsRefused as e:
+            print('REFUSED', lead['email'], e, flush=True); queue.pop(0); sent.add(hsh(lead['email'])); save_state(); continue
+        except (smtplib.SMTPServerDisconnected, smtplib.SMTPSenderRefused, smtplib.SMTPDataError, OSError, smtplib.SMTPException) as e:
+            txt = str(e).lower(); print('SEND FAIL', lead['email'], e, flush=True)
+            if any(k in txt for k in ('limit', 'quota', '5.4.5', '4.7.0', 'rate', 'too many', 'suspicious', 'blocked')):
+                alert('Gmail sending limit or block hit: ' + str(e)[:150] + '. Bot stops for this window and resumes next window.')
+                stats[win] = DAILY_CAP; break           # stop for the rest of this window
+            fails += 1
+            if fails >= 4: alert('Gmail kept failing this run: ' + str(e)[:150]); break
+            try: s.quit()
+            except Exception: pass
+            try: s = smtp_open()
+            except AuthDead: alert('Gmail refused the app password mid-run. Update GMAIL_APP_PASSWORD.'); break
+            if not s: break
             continue
+        queue.pop(0); fails = 0
         sent.add(hsh(lead['email'])); n += 1
-        today = datetime.datetime.now(PK).date()
+        stats[win] = done_today + n
+        save_state()
         log_sheet({'date': today.isoformat(), 'practice': lead['practice'], 'email': lead['email'], 'state': lead.get('state', ''),
-                   'subject': subj, 'status': 'Sent', 'followup': add_workdays(today).isoformat(), 'source': 'bot'})
+                   'type': lead.get('type', ''), 'site': lead.get('site', ''), 'version': lead['version'], 'subject': subj,
+                   'status': 'Sent', 'followup': add_workdays(today).isoformat(), 'contact': lead.get('contact', ''),
+                   'title': lead.get('title', ''), 'greet': (lead.get('greet') or 'Hi there'), 'npi': lead.get('npi', ''),
+                   'source': 'bot'})
         print('sent', n, lead['email'], flush=True)
-        if n < allowed: time.sleep(random.randint(*GAP))
-    s.quit()
+        if n < allowed and queue: time.sleep(random.randint(*GAP))
+    try: s.quit()
+    except Exception: pass
+    print('DONE sent', n, flush=True)
 
-stats[win] = done_today + n
-json.dump(dict(sorted(stats.items())[-14:]), open(D + 'stats.json', 'w'))
-open(D + 'sent_hashes.txt', 'w').write('\n'.join(sorted(sent)) + '\n')
-with open(D + 'queue.jsonl', 'w') as f:
-    for q in queue: f.write(json.dumps(q) + '\n')
-print('DONE sent', n)
+try:
+    main()
+except Exception as e:
+    traceback.print_exc(); alert('Bot crashed: ' + repr(e)[:200])
+finally:
+    try: save_state()
+    except Exception as e: print('save failed', e)
+# fail the GitHub run only for problems that need a person, so GitHub emails you
+sys.exit(1 if any(k in ' '.join(FATAL) for k in ('app password', 'Groq key', 'missing', 'empty', 'crashed')) else 0)
