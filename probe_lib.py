@@ -215,9 +215,38 @@ def jina_domain(row):
     except Exception: return None
     return _best_host([x.get('url','') for x in data],row)
 
+YSEARCH={'queries':0,'max':int(os.environ.get('YAHOO_MAX',400)),'dead':False,'fails':0}
+_YLOCK=threading.Lock()
+_YS=requests.Session(); _YS.headers.update({'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36','Accept-Language':'en-US,en;q=0.9'})
+def yahoo_domain(row):
+    """Free Yahoo results page, no key, no monthly quota."""
+    with _LOCK:
+        if YSEARCH['dead'] or YSEARCH['queries']>=YSEARCH['max']: return 'skip'
+        YSEARCH['queries']+=1
+    q='%s %s %s'%(row['org_name'],row['city'].title(),row['state'])
+    r=None
+    with _YLOCK:     # one request at a time, spaced out; on a rate-limit, cool down and try again
+        for wait in (0, 45, 90):
+            if wait: _t.sleep(wait)
+            _t.sleep(float(os.environ.get('YAHOO_GAP', 4)))
+            try: r=_YS.get('https://search.yahoo.com/search',params={'p':q},timeout=25)
+            except Exception: r=None
+            if r is not None and r.status_code==200 and 'href' in r.text: break
+    if r is None or r.status_code!=200 or 'href' not in r.text:
+        with _LOCK:
+            YSEARCH['fails']+=1
+            if YSEARCH['fails']>=3: YSEARCH['dead']=True
+        return 'skip'
+    urls=[]
+    for h in re.findall(r'href="(https?://[^"]+)"',r.text):
+        h=H.unescape(h); m=re.search(r'/RU=([^/]+)/',h)
+        if m: h=_U.unquote(m.group(1))
+        if not re.search(r'yahoo\.|yimg\.|bing\.|microsoft\.',h): urls.append(h)
+    return _best_host(urls[:15],row)
+
 def search_domain(row):
     """Try every search source in turn: Gemini (Google), then DuckDuckGo, then Groq. 'skip' means that source is out for now."""
-    for fn in (gemini_domain, tavily_domain, jina_domain, bing_domain, ddg_domain, groq_domain):
+    for fn in (gemini_domain, yahoo_domain, bing_domain, ddg_domain, tavily_domain, jina_domain, groq_domain):   # free no-quota sources first, saving the monthly quotas
         d=fn(row)
         if d=='skip': continue
         if d:
@@ -226,7 +255,7 @@ def search_domain(row):
             return d
         # source answered "not found": still let the next source try once
     with _LOCK:
-        if (TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max'] or not os.environ.get('TAVILY_API_KEY')) and (JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max'] or not os.environ.get('JINA_API_KEY')) and (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']):
+        if (TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max'] or not os.environ.get('TAVILY_API_KEY')) and (JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max'] or not os.environ.get('JINA_API_KEY')) and (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']) and (YSEARCH['dead'] or YSEARCH['queries']>=YSEARCH['max']):
             SEARCH['limited']=True
     return None
 
