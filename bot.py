@@ -471,7 +471,7 @@ def main():
     # and the verified "Not sent" rows in the tracker are pulled fresh each run (never stored, so nothing goes stale)
     try: npi_refresh()
     except Exception as e: print('npi refresh failed', repr(e)[:150], flush=True)
-    if FIND_ONLY or len(queue) < 150 or os.environ.get('FORCE_PROBE'):
+    if (FIND_ONLY and len(queue) < int(os.environ.get('QUEUE_MAX', 1500))) or len(queue) < 150 or os.environ.get('FORCE_PROBE'):   # finder stops topping up once a big backlog is banked
         try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 250))) + queue
         except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
         save_state()
