@@ -94,7 +94,7 @@ Website text (may be messy):
 Return JSON only: {{"fit": true/false, "line": "...", "subject": "..."}}
 fit=false if this is not an outpatient/residential mental health or addiction treatment provider that bills insurance, or if it is a hospital, school, government body, or a billing company.
 line: one natural sentence (max 30 words) showing you looked at their site, e.g. "I came across X and saw that you offer ...". Plain, warm, specific. No praise words like amazing. No links, no prices, no word "free", no mention of location of the sender or remote work.
-subject: max 9 words, clearly asks if they'd work with you on their billing, mentions the practice's short name. Not salesy."""
+subject: max 9 words, a plain question asking if they'd be open to working with me on their billing, mentions the practice's short name. Write as one person (I/me), never "we" or "us". No dashes, colons or emojis. Not salesy."""
     if not GROQ: return None
     for model in GROQ_MODELS:
         for _ in range(3):
@@ -112,7 +112,9 @@ subject: max 9 words, clearly asks if they'd work with you on their billing, men
                 j = json.loads(r.json()['choices'][0]['message']['content'])
                 if not j.get('fit'): return None
                 line, subj = str(j['line']).strip(), str(j['subject']).strip()
-                if BANNED.search(line) or BANNED.search(subj) or len(line) > 260 or not line or not subj: return None
+                subj = re.sub(r'\s*[\u2013\u2014:]\s*', ', ', subj).strip(' ,')
+                if re.search(r'\b(we|us|our)\b', subj, re.I): subj = ''
+                if BANNED.search(line) or (subj and BANNED.search(subj)) or len(line) > 260 or not line: return None
                 return line, subj
             except Exception as e:
                 print('groq err', model, e, flush=True); time.sleep(5)
