@@ -245,14 +245,17 @@ def yahoo_domain(row):
     return _best_host(urls[:15],row)
 
 # ---------- keyed search APIs (free tiers); each runs only when its key is set ----------
-KSEARCH={k:{'queries':0,'max':int(os.environ.get(k.upper()+'_MAX',m)),'dead':False} for k,m in (('serper',8),('serpapi',3),('exa',8),('langsearch',300))}
+KSEARCH={k:{'queries':0,'max':int(os.environ.get(k.upper()+'_MAX',m)),'dead':False} for k,m in (('serper',12),('serpapi',3),('exa',12),('langsearch',300))}
 def _keyed(name,row):
-    key=os.environ.get({'serper':'SERPER_API_KEY','serpapi':'SERPAPI_KEY','exa':'EXA_API_KEY','langsearch':'LANGSEARCH_API_KEY'}[name],'')
+    ev={'serper':'SERPER_API_KEY','serpapi':'SERPAPI_KEY','exa':'EXA_API_KEY','langsearch':'LANGSEARCH_API_KEY'}[name]
+    keys=[k for k in (os.environ.get(ev,''),os.environ.get(ev+'_2',''),os.environ.get(ev+'_3','')) if k]   # backup accounts: used when the first runs out
     st=KSEARCH[name]
-    if not key: return 'skip'
+    if not keys: return 'skip'
     with _LOCK:
-        if st['dead'] or st['queries']>=st['max']: return 'skip'
+        ki=st.setdefault('ki',0)
+        if st['dead'] or ki>=len(keys) or st['queries']>=st['max']: return 'skip'
         st['queries']+=1
+    key=keys[ki]
     q='%s %s %s'%(row['org_name'],row['city'].title(),row['state'])
     try:
         if name=='serper':
@@ -268,8 +271,11 @@ def _keyed(name,row):
             r=requests.post('https://api.langsearch.com/v1/web-search',headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},json={'query':q,'count':8},timeout=30)
             get=lambda j:[x.get('url','') for x in ((j.get('data') or {}).get('webPages') or {}).get('value',[])]
     except Exception: return None
-    if r.status_code in (401,402,403,429,432):
-        with _LOCK: st['dead']=True
+    if r.status_code in (401,402,403,429,432) or (r.status_code==400 and 'credit' in r.text.lower()):
+        with _LOCK:
+            if st.get('ki',0)==ki: st['ki']=ki+1      # this key is spent or refused: move to the next account's key
+            if st['ki']>=len(keys): st['dead']=True
+        print('search %s key#%d refused (%s), next key'%(name,ki+1,r.status_code))
         return 'skip'
     if r.status_code!=200: return None
     try: return _best_host(get(r.json()),row)
