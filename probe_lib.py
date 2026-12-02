@@ -245,7 +245,7 @@ def yahoo_domain(row):
     return _best_host(urls[:15],row)
 
 # ---------- keyed search APIs (free tiers); each runs only when its key is set ----------
-KSEARCH={k:{'queries':0,'max':int(os.environ.get(k.upper()+'_MAX',m)),'dead':False} for k,m in (('serper',40),('serpapi',3),('exa',30),('langsearch',100))}
+KSEARCH={k:{'queries':0,'max':int(os.environ.get(k.upper()+'_MAX',m)),'dead':False} for k,m in (('serper',8),('serpapi',3),('exa',8),('langsearch',300))}
 def _keyed(name,row):
     key=os.environ.get({'serper':'SERPER_API_KEY','serpapi':'SERPAPI_KEY','exa':'EXA_API_KEY','langsearch':'LANGSEARCH_API_KEY'}[name],'')
     st=KSEARCH[name]
