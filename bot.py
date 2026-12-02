@@ -18,6 +18,8 @@ SHEET_KEY = os.environ.get('SHEET_SECRET', '')
 PK = datetime.timezone(datetime.timedelta(hours=5))
 D = 'data/'
 T0 = time.time()
+PROBE_CAP = int(os.environ.get('PROBE_CAP_MIN', 13)) * 60   # website checks stop here
+WRITE_CAP = int(os.environ.get('WRITE_CAP_MIN', 14)) * 60   # personal lines stop here
 BUDGET = int(os.environ.get('BUDGET_MIN', 36)) * 60   # stop sending before GitHub's job timeout
 GROQ_MODELS = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b']
 FATAL = []
@@ -55,6 +57,7 @@ if now < start: start -= datetime.timedelta(days=1)
 end = start + datetime.timedelta(hours=13.5)
 win = start.date().isoformat()
 done_today = stats.get(win, 0)
+FIND_ONLY = os.environ.get('FIND_ONLY') == '1'   # daytime runs: only find and queue leads, never send
 DRY = os.environ.get('DRY_RUN') == '1'      # full run (leads, search, personal lines, sheet pull) but sends nothing and logs nothing
 if os.environ.get('FORCE_OFF') == '1' and not DRY:
     print('paused (PAUSED=1)'); allowed = 0
@@ -259,7 +262,7 @@ def npi_refresh(calls=None):
     try: done = set(json.load(open(D + 'cursor.json'))['done_npis'])
     except Exception: done = set()
     left = sum(1 for r in rows if r['npi'] not in done)
-    if left > 8000 and time.time() - cur.get('last', 0) < 86400:     # plenty unchecked: top up at most once a day
+    if left > 15000 and time.time() - cur.get('last', 0) < 86400:     # plenty unchecked: top up at most once a day
         print('npi refresh: skipped,', left, 'practices still unchecked', flush=True); return
     cur['last'] = time.time()
     added = []
@@ -336,7 +339,7 @@ def find_leads(n_orgs):
     ex = cf.ThreadPoolExecutor(40)
     futs = [ex.submit(P.probe, r) for r in sel]
     try:
-      for f in cf.as_completed(futs, timeout=max(60, 13 * 60 - (time.time() - T0))):   # cap the website checks so sending always gets its time
+      for f in cf.as_completed(futs, timeout=max(60, PROBE_CAP - (time.time() - T0))):   # cap the website checks so sending always gets its time
             try:
                 x = f.result()
                 if not x or x['flags']: continue
@@ -351,7 +354,7 @@ def find_leads(n_orgs):
     unfinished = {r['npi'] for r, f in zip(sel, futs) if not f.done()}
     leads, keep_for_later = [], set(unfinished)
     for k, (x, (_, email, t), text) in enumerate(found):
-        if time.time() - T0 > 14 * 60:               # leave time for sending; finish the rest next run
+        if time.time() - T0 > WRITE_CAP:               # leave time for sending; finish the rest next run
             keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
         w = groq_write(x['org'], x['type'], text)
         if w in ('DEAD', 'QUOTA'): w = (plain_line(x['org']), '')     # Groq out for today: plain opener, never lose the lead
@@ -463,15 +466,17 @@ def main():
                    'status': 'Bounced', 'followup': '', 'source': 'bot'})
     queue = [q for q in queue if q.get('email') and q.get('version') in vers and hsh(q['email']) not in sent]
     save_state()
-    if not allowed: return
+    if not allowed and not FIND_ONLY: return
     # both sources every run: the bot's own finder (NPI list + web) keeps its queue topped up,
     # and the verified "Not sent" rows in the tracker are pulled fresh each run (never stored, so nothing goes stale)
     try: npi_refresh()
     except Exception as e: print('npi refresh failed', repr(e)[:150], flush=True)
-    if len(queue) < 150 or os.environ.get('FORCE_PROBE'):
+    if FIND_ONLY or len(queue) < 150 or os.environ.get('FORCE_PROBE'):
         try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 250))) + queue
         except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
         save_state()
+    if FIND_ONLY:
+        print('find-only run done: own queue now', len(queue), flush=True); return
     sl = sheet_leads()
     seen_e = set(); mixed = []
     for i in range(max(len(sl), len(queue))):          # alternate: one sheet lead, one own lead
