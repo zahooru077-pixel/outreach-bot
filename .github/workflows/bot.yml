@@ -1,8 +1,8 @@
 name: outreach
 on:
   schedule:
-    - cron: '30,0 13-23 * * *'   # every 30 min, 18:30 PKT onward
-    - cron: '0,30 0-2 * * *'     # until 08:00 PKT
+    - cron: '7,37 13-23 * * *'   # every 30 min, 18:30 PKT onward
+    - cron: '7,37 0-2 * * *'     # until 08:00 PKT
   workflow_dispatch:
     inputs:
       per_run:
