@@ -244,9 +244,44 @@ def yahoo_domain(row):
         if not re.search(r'yahoo\.|yimg\.|bing\.|microsoft\.',h): urls.append(h)
     return _best_host(urls[:15],row)
 
+# ---------- keyed search APIs (free tiers); each runs only when its key is set ----------
+KSEARCH={k:{'queries':0,'max':int(os.environ.get(k.upper()+'_MAX',m)),'dead':False} for k,m in (('serper',40),('serpapi',3),('exa',30),('langsearch',100))}
+def _keyed(name,row):
+    key=os.environ.get({'serper':'SERPER_API_KEY','serpapi':'SERPAPI_KEY','exa':'EXA_API_KEY','langsearch':'LANGSEARCH_API_KEY'}[name],'')
+    st=KSEARCH[name]
+    if not key: return 'skip'
+    with _LOCK:
+        if st['dead'] or st['queries']>=st['max']: return 'skip'
+        st['queries']+=1
+    q='%s %s %s'%(row['org_name'],row['city'].title(),row['state'])
+    try:
+        if name=='serper':
+            r=requests.post('https://google.serper.dev/search',headers={'X-API-KEY':key,'Content-Type':'application/json'},json={'q':q,'gl':'us','num':10},timeout=30)
+            get=lambda j:[x.get('link','') for x in j.get('organic',[])]
+        elif name=='serpapi':
+            r=requests.get('https://serpapi.com/search.json',params={'engine':'google','q':q,'gl':'us','api_key':key},timeout=40)
+            get=lambda j:[x.get('link','') for x in j.get('organic_results',[])]
+        elif name=='exa':
+            r=requests.post('https://api.exa.ai/search',headers={'x-api-key':key,'Content-Type':'application/json'},json={'query':q,'numResults':8,'type':'keyword'},timeout=30)
+            get=lambda j:[x.get('url','') for x in j.get('results',[])]
+        else:
+            r=requests.post('https://api.langsearch.com/v1/web-search',headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},json={'query':q,'count':8},timeout=30)
+            get=lambda j:[x.get('url','') for x in ((j.get('data') or {}).get('webPages') or {}).get('value',[])]
+    except Exception: return None
+    if r.status_code in (401,402,403,429,432):
+        with _LOCK: st['dead']=True
+        return 'skip'
+    if r.status_code!=200: return None
+    try: return _best_host(get(r.json()),row)
+    except Exception: return None
+def serper_domain(row): return _keyed('serper',row)
+def serpapi_domain(row): return _keyed('serpapi',row)
+def exa_domain(row): return _keyed('exa',row)
+def langsearch_domain(row): return _keyed('langsearch',row)
+
 def search_domain(row):
     """Try every search source in turn: Gemini (Google), then DuckDuckGo, then Groq. 'skip' means that source is out for now."""
-    for fn in (gemini_domain, yahoo_domain, bing_domain, ddg_domain, tavily_domain, jina_domain, groq_domain):   # free no-quota sources first, saving the monthly quotas
+    for fn in (gemini_domain, yahoo_domain, bing_domain, ddg_domain, langsearch_domain, serper_domain, exa_domain, tavily_domain, jina_domain, serpapi_domain, groq_domain):   # free no-quota sources first, saving the monthly quotas
         d=fn(row)
         if d=='skip': continue
         if d:
@@ -255,7 +290,7 @@ def search_domain(row):
             return d
         # source answered "not found": still let the next source try once
     with _LOCK:
-        if (TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max'] or not os.environ.get('TAVILY_API_KEY')) and (JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max'] or not os.environ.get('JINA_API_KEY')) and (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']) and (YSEARCH['dead'] or YSEARCH['queries']>=YSEARCH['max']):
+        if (TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max'] or not os.environ.get('TAVILY_API_KEY')) and (JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max'] or not os.environ.get('JINA_API_KEY')) and (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']) and (YSEARCH['dead'] or YSEARCH['queries']>=YSEARCH['max']) and all(v['dead'] or v['queries']>=v['max'] for v in KSEARCH.values()):
             SEARCH['limited']=True
     return None
 
