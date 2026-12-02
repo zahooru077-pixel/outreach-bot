@@ -55,7 +55,10 @@ if now < start: start -= datetime.timedelta(days=1)
 end = start + datetime.timedelta(hours=13.5)
 win = start.date().isoformat()
 done_today = stats.get(win, 0)
-if now >= end or os.environ.get('FORCE_OFF'):
+DRY = os.environ.get('DRY_RUN') == '1'      # full run (leads, search, personal lines, sheet pull) but sends nothing and logs nothing
+if os.environ.get('FORCE_OFF') == '1' and not DRY:
+    print('paused (PAUSED=1)'); allowed = 0
+elif now >= end and not DRY:
     print('outside sending window'); allowed = 0
 else:
     allowed = max(0, min(PER_RUN, DAILY_CAP - done_today))
@@ -247,6 +250,12 @@ def npi_refresh(calls=None):
     f = D + 'npi_targets.csv'; cf = D + 'npi_refresh.json'
     rows = list(csv.DictReader(open(f))); have = {r['npi'] for r in rows}; fields = list(rows[0].keys())
     cur = json.load(open(cf)) if os.path.exists(cf) else {'s': 0, 't': 0, 'skip': 0}
+    try: done = set(json.load(open(D + 'cursor.json'))['done_npis'])
+    except Exception: done = set()
+    left = sum(1 for r in rows if r['npi'] not in done)
+    if left > 8000 and time.time() - cur.get('last', 0) < 86400:     # plenty unchecked: top up at most once a day
+        print('npi refresh: skipped,', left, 'practices still unchecked', flush=True); return
+    cur['last'] = time.time()
     added = []
     for _ in range(calls):
         st, tx = US_STATES[cur['s'] % len(US_STATES)], NPI_TAX[cur['t'] % len(NPI_TAX)]
@@ -293,7 +302,10 @@ def osm_rows(done):
                     w = csv.DictWriter(fh, fieldnames=list(got[0].keys())); w.writeheader(); w.writerows(got)
                 open(st, 'w').write(str(time.time()))
                 print('osm: fetched', len(got), 'places', flush=True)
-        except Exception as e: print('osm fetch failed', e, flush=True)
+            else:
+                open(st, 'w').write(str(time.time() - 6 * 86400)); print('osm: fetch failed, retry in a day', flush=True)
+        except Exception as e:
+            open(st, 'w').write(str(time.time() - 6 * 86400)); print('osm fetch failed', e, flush=True)
     if not os.path.exists(f): return []
     rows = [r for r in csv.DictReader(open(f)) if r['npi'] not in done and not P.BAD.search(r['org_name'])]
     print('osm: unchecked places left', len(rows), flush=True)
@@ -315,8 +327,10 @@ def find_leads(n_orgs):
     sel = take + sel
     cur['state_idx'] = i % max(1, len(states))
     found, dead_sites = [], []
-    with cf.ThreadPoolExecutor(40) as ex:
-        for f in cf.as_completed([ex.submit(P.probe, r) for r in sel]):
+    ex = cf.ThreadPoolExecutor(40)
+    futs = [ex.submit(P.probe, r) for r in sel]
+    try:
+      for f in cf.as_completed(futs, timeout=max(60, 13 * 60 - (time.time() - T0))):   # cap the website checks so sending always gets its time
             try:
                 x = f.result()
                 if not x or x['flags']: continue
@@ -326,7 +340,10 @@ def find_leads(n_orgs):
                 text = re.sub(r'\s+', ' ', H.unescape(re.sub(r'<script.*?</script>|<style.*?</style>|<[^>]+>', ' ', html_ or '', flags=re.S)))
                 found.append((x, b, text))
             except Exception: pass
-    leads, keep_for_later = [], set()
+    except cf.TimeoutError: print('probe time cap reached, rest next run', flush=True)
+    ex.shutdown(wait=False, cancel_futures=True)
+    unfinished = {r['npi'] for r, f in zip(sel, futs) if not f.done()}
+    leads, keep_for_later = [], set(unfinished)
     for k, (x, (_, email, t), text) in enumerate(found):
         if time.time() - T0 > 14 * 60:               # leave time for sending; finish the rest next run
             keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
@@ -423,6 +440,10 @@ def smtp_open():
             print('smtp connect retry', k, e, flush=True); time.sleep(20 * (k + 1))
     return None
 
+def smtp_check():
+    try: s = smtp_open(); s.quit(); return True
+    except Exception as e: print('smtp check failed', e, flush=True); return False
+
 queue = [json.loads(l) for l in open(D + 'queue.jsonl') if l.strip()] if os.path.exists(D + 'queue.jsonl') else []
 
 def main():
@@ -453,6 +474,14 @@ def main():
     print('leads ready this run:', len(mixed), '(sheet', len(sl), '+ own queue', len(queue), ')', flush=True)
     if not mixed: alert('No leads ready: the sheet has no Not sent rows and the finder found none.'); return
     own = {id(q) for q in queue}
+    if DRY:
+        k = 0
+        for lead in mixed[:8]:
+            if not personalize(lead): print('DRY not a fit', lead['email'], flush=True); continue
+            subj, body = build(lead); k += 1
+            print('DRY would send', lead.get('src', 'own'), lead['email'], '|', subj, '|', body.split('\n\n')[1][:160], flush=True)
+        print('DRY ok: smtp check', 'yes' if smtp_check() else 'NO', '| leads ready', len(mixed), flush=True)
+        return
     try: s = smtp_open()
     except AuthDead as e:
         alert('Gmail refused the app password (password changed or 2-Step turned off). Make a new app password and update GMAIL_APP_PASSWORD.'); return
