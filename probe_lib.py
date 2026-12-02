@@ -285,14 +285,17 @@ def serpapi_domain(row): return _keyed('serpapi',row)
 def exa_domain(row): return _keyed('exa',row)
 def langsearch_domain(row): return _keyed('langsearch',row)
 
+SRC_HITS={}
 def search_domain(row):
     """Try every search source in turn: Gemini (Google), then DuckDuckGo, then Groq. 'skip' means that source is out for now."""
     for fn in (gemini_domain, yahoo_domain, bing_domain, ddg_domain, langsearch_domain, serper_domain, exa_domain, tavily_domain, jina_domain, serpapi_domain, groq_domain):   # free no-quota sources first, saving the monthly quotas
         d=fn(row)
         if d=='skip': continue
         if d:
-            with _LOCK: SEARCH['hits']+=1
-            row['_src']=fn.__name__.split('_')[0]
+            with _LOCK:
+                SEARCH['hits']+=1
+                _s=fn.__name__.split('_')[0]; SRC_HITS[_s]=SRC_HITS.get(_s,0)+1
+            row['_src']=_s
             return d
         # source answered "not found": still let the next source try once
     with _LOCK:
