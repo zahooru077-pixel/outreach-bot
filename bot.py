@@ -89,13 +89,14 @@ def groq_write(practice, kind, site_text):
     prompt = f"""You write one opening sentence for a cold email from a US-focused medical biller to a mental health practice.
 Practice: {practice}. Type: {kind}.
 Website text (may be messy):
-{site_text[:3500]}
+{site_text[:2500]}
 
 Return JSON only: {{"fit": true/false, "line": "...", "subject": "..."}}
 fit=false if this is not an outpatient/residential mental health or addiction treatment provider that bills insurance, or if it is a hospital, school, government body, or a billing company.
 line: one natural sentence (max 30 words) showing you looked at their site, e.g. "I came across X and saw that you offer ...". Plain, warm, specific. No praise words like amazing. No links, no prices, no word "free", no mention of location of the sender or remote work.
 subject: max 9 words, a plain question asking if they'd be open to working with me on their billing, mentions the practice's short name. Write as one person (I/me), never "we" or "us". No dashes, colons or emojis. Not salesy."""
-    if not GROQ: return None
+    if not GROQ: return 'QUOTA'
+    quota_hits = 0
     for model in GROQ_MODELS:
         for _ in range(3):
             try:
@@ -104,7 +105,7 @@ subject: max 9 words, a plain question asking if they'd be open to working with 
                     json={'model': model, 'temperature': 0.5, 'response_format': {'type': 'json_object'},
                           'messages': [{'role': 'user', 'content': prompt}]})
                 if r.status_code == 429:
-                    if 'per day' in r.text.lower() or float(r.headers.get('retry-after') or 0) > 90: break   # daily quota -> next model
+                    if 'per day' in r.text.lower() or float(r.headers.get('retry-after') or 0) > 90: quota_hits += 1; break   # daily quota -> next model
                     time.sleep(20); continue
                 if r.status_code in (400, 404) and 'model' in r.text.lower(): break      # model retired -> next model
                 if r.status_code == 401: alert('Groq key rejected (401). Replace GROQ_API_KEY in GitHub secrets.'); return 'DEAD'
@@ -114,11 +115,66 @@ subject: max 9 words, a plain question asking if they'd be open to working with 
                 line, subj = str(j['line']).strip(), str(j['subject']).strip()
                 subj = re.sub(r'\s*[\u2013\u2014:]\s*', ', ', subj).strip(' ,')
                 if re.search(r'\b(we|us|our)\b', subj, re.I): subj = ''
+                subj = re.sub(r'^([A-Z][\w&\' ]{2,40}?) (would|open|interested|could)\b', r'\1, \2', subj)
+                line = line.translate({0x2010: '-', 0x2011: '-', 0x2012: '-', 0x2013: '-', 0x2014: ', ', 0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"', 0xa0: ' '})
                 if BANNED.search(line) or (subj and BANNED.search(subj)) or len(line) > 260 or not line: return None
                 return line, subj
             except Exception as e:
                 print('groq err', model, e, flush=True); time.sleep(5)
-    return None
+    return 'QUOTA' if quota_hits else None
+
+def clean_name(n):
+    n = re.sub(r'\s*\([^)]*\)', '', str(n))
+    n = re.sub(r',?\s*\b(llc|pllc|p\.?c\.?|inc\.?|ltd|p\.?a\.?|corp)\b\.?', '', str(n), flags=re.I).strip(' ,.')
+    return n.title() if n.isupper() else n
+def plain_line(practice):
+    return f"I came across {clean_name(practice)} while looking at mental health practices."
+
+def site_text(url):
+    if not url: return ''
+    u = url if url.startswith('http') else 'https://' + url
+    _, h = P.get(u)
+    return re.sub(r'\s+', ' ', H.unescape(re.sub(r'<script.*?</script>|<style.*?</style>|<[^>]+>', ' ', h or '', flags=re.S)))
+
+DONE_DOMAINS = set()   # practice domains already emailed (from the tracker), so no practice gets a second email at another address
+def dom(e): return e.split('@', 1)[1].lower()
+def sheet_leads(limit=150):
+    # verified leads Hark's lead finder adds to the tracker as "Not sent"
+    if not SHEET_URL: return []
+    try:
+        r = requests.post(SHEET_URL, json={'secret': SHEET_KEY, 'action': 'pull', 'limit': limit}, timeout=90)
+        j = json.loads(r.text)
+        rows = j if isinstance(j, list) else j['leads']
+        if isinstance(j, dict): DONE_DOMAINS.update(d.lower() for d in j.get('done_domains', []))
+    except Exception as e:
+        print('sheet pull failed', repr(e)[:150], r.text[:80] if 'r' in dir() else '', flush=True); return []
+    out = []
+    for x in rows:
+        em = str(x.get('email', '')).strip().lower()
+        if not re.fullmatch(r'[\w.+%-]+@[\w-]+(\.[\w-]+)+', em) or hsh(em) in sent or dom(em) in DONE_DOMAINS: continue
+        v = x.get('version') if x.get('version') in vers else 'C'
+        pr = clean_name(x.get('practice', ''))
+        g = str(x.get('greet') or 'Hi there').strip()
+        if re.match(r'Hello .* team$', g): g = f'Hello {pr} team'
+        out.append({'practice': pr, 'email': em, 'greet': g,
+                    'version': v, 'line': '', 'subject': '', 'state': x.get('state', ''), 'site': x.get('site', ''),
+                    'type': x.get('type', ''), 'contact': x.get('contact', ''), 'title': x.get('title', ''),
+                    'row': x.get('row'), 'src': 'sheet'})
+    print('sheet: pulled', len(rows), 'Not sent rows,', len(out), 'new to email', flush=True)
+    return out
+
+def personalize(lead):
+    # sheet leads arrive without a personal line: write one from their site, or use the plain opener
+    if lead.get('line'): return True
+    w = groq_write(lead['practice'], lead.get('type') or 'mental health practice', site_text(lead.get('site')))
+    if w == 'DEAD' or w == 'QUOTA' or w is None and not GROQ:
+        lead['line'] = plain_line(lead['practice']); return True
+    if w is None:
+        if lead.get('src') == 'sheet': lead['line'] = plain_line(lead['practice']); return True   # human-verified lead: keep it
+        return False
+    lead['line'], s2 = w
+    if s2: lead['subject'] = s2
+    return True
 
 # ---------- lead finder (practice's own website, published emails only) ----------
 BADLOCAL = re.compile(r'schedul|appoint|record|roi|release|^hr|career|job|hiring|recruit|noreply|no-reply|donotreply|privacy|compliance|webmaster|marketing|press|media|news|referral|fax|pharm|lab|test|example|abuse|postmaster', re.I)
@@ -153,7 +209,7 @@ def find_leads(n_orgs):
     if not sel: alert('Lead list is empty. No new practices to check.'); return []
     cur['state_idx'] = i % max(1, len(states))
     found, dead_sites = [], []
-    with cf.ThreadPoolExecutor(30) as ex:
+    with cf.ThreadPoolExecutor(40) as ex:
         for f in cf.as_completed([ex.submit(P.probe, r) for r in sel]):
             try:
                 x = f.result()
@@ -169,7 +225,7 @@ def find_leads(n_orgs):
         if time.time() - T0 > 14 * 60:               # leave time for sending; finish the rest next run
             keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
         w = groq_write(x['org'], x['type'], text)
-        if w == 'DEAD': keep_for_later |= {y[0]['npi'] for y in found[k:]}; break
+        if w in ('DEAD', 'QUOTA'): w = (plain_line(x['org']), '')     # Groq out for today: plain opener, never lose the lead
         if not w: continue
         name = (x['official'] or '').split()
         greet = ('Hi ' + name[0].title()) if t in ('owner', 'billing') and name else 'Hi there'
@@ -245,6 +301,7 @@ def log_sheet(rec):
         try:
             r = requests.post(SHEET_URL, json={**rec, 'secret': SHEET_KEY}, timeout=30)
             if r.text.strip() == 'ok': return
+            if r.text.strip() == 'rowmismatch': rec = {**rec, 'row': ''}; continue
             if r.text.strip() == 'no': print('sheet: secret mismatch, check SHEET_SECRET', flush=True); return
         except Exception as e: print('sheet err', e, flush=True)
         time.sleep(5)
@@ -274,29 +331,44 @@ def main():
     queue = [q for q in queue if q.get('email') and q.get('version') in vers and hsh(q['email']) not in sent]
     save_state()
     if not allowed: return
-    if len(queue) < 60 or os.environ.get('FORCE_PROBE'):
-        try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 150))) + queue
+    # both sources every run: the bot's own finder (NPI list + web) keeps its queue topped up,
+    # and the verified "Not sent" rows in the tracker are pulled fresh each run (never stored, so nothing goes stale)
+    if len(queue) < 150 or os.environ.get('FORCE_PROBE'):
+        try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 250))) + queue
         except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
         save_state()
-    if not queue: alert('No leads in the queue to send.'); return
+    sl = sheet_leads()
+    seen_e = set(); mixed = []
+    for i in range(max(len(sl), len(queue))):          # alternate: one sheet lead, one own lead
+        for L in (sl[i:i + 1] + queue[i:i + 1]):
+            if L['email'].lower() not in seen_e: seen_e.add(L['email'].lower()); mixed.append(L)
+    print('leads ready this run:', len(mixed), '(sheet', len(sl), '+ own queue', len(queue), ')', flush=True)
+    if not mixed: alert('No leads ready: the sheet has no Not sent rows and the finder found none.'); return
+    own = {id(q) for q in queue}
     try: s = smtp_open()
     except AuthDead as e:
         alert('Gmail refused the app password (password changed or 2-Step turned off). Make a new app password and update GMAIL_APP_PASSWORD.'); return
     if not s: alert('Could not reach Gmail SMTP after 4 tries; will retry next run.'); return
     n = 0; fails = 0
-    while queue and n < allowed:
+    def drop(L):
+        if id(L) in own:
+            try: queue.remove(L)
+            except ValueError: pass
+    while mixed and n < allowed:
         if time.time() - T0 > BUDGET: print('time budget reached, rest next run', flush=True); break
-        lead = queue[0]
-        if hsh(lead['email']) in sent or not has_mx(lead['email'].split('@')[1]):
-            queue.pop(0); continue
+        lead = mixed[0]
+        if hsh(lead['email']) in sent or dom(lead['email']) in DONE_DOMAINS or not has_mx(dom(lead['email'])):
+            mixed.pop(0); drop(lead); continue
+        if not personalize(lead):
+            print('not a fit, skipped', lead['email'], flush=True); mixed.pop(0); drop(lead); continue
         try: subj, body = build(lead)
         except Exception as e:
-            print('build fail', lead.get('email'), e, flush=True); queue.pop(0); continue
+            print('build fail', lead.get('email'), e, flush=True); mixed.pop(0); drop(lead); continue
         m = EmailMessage(); m['From'] = f'Usama Zahoor <{FROM}>'; m['To'] = lead['email']; m['Subject'] = subj; m.set_content(body)
         try:
             s.send_message(m)
         except smtplib.SMTPRecipientsRefused as e:
-            print('REFUSED', lead['email'], e, flush=True); queue.pop(0); sent.add(hsh(lead['email'])); save_state(); continue
+            print('REFUSED', lead['email'], e, flush=True); mixed.pop(0); drop(lead); sent.add(hsh(lead['email'])); save_state(); continue
         except (smtplib.SMTPServerDisconnected, smtplib.SMTPSenderRefused, smtplib.SMTPDataError, OSError, smtplib.SMTPException) as e:
             txt = str(e).lower(); print('SEND FAIL', lead['email'], e, flush=True)
             if any(k in txt for k in ('limit', 'quota', '5.4.5', '4.7.0', 'rate', 'too many', 'suspicious', 'blocked')):
@@ -310,17 +382,18 @@ def main():
             except AuthDead: alert('Gmail refused the app password mid-run. Update GMAIL_APP_PASSWORD.'); break
             if not s: break
             continue
-        queue.pop(0); fails = 0
+        mixed.pop(0); drop(lead); fails = 0
         sent.add(hsh(lead['email'])); n += 1
+        if not re.match(r'(gmail|yahoo|hotmail|outlook|aol|icloud)\.', dom(lead['email'])): DONE_DOMAINS.add(dom(lead['email']))
         stats[win] = done_today + n
         save_state()
         log_sheet({'date': today.isoformat(), 'practice': lead['practice'], 'email': lead['email'], 'state': lead.get('state', ''),
                    'type': lead.get('type', ''), 'site': lead.get('site', ''), 'version': lead['version'], 'subject': subj,
                    'status': 'Sent', 'followup': add_workdays(today).isoformat(), 'contact': lead.get('contact', ''),
                    'title': lead.get('title', ''), 'greet': (lead.get('greet') or 'Hi there'), 'npi': lead.get('npi', ''),
-                   'source': 'bot'})
-        print('sent', n, lead['email'], flush=True)
-        if n < allowed and queue: time.sleep(random.randint(*GAP))
+                   'source': 'bot', 'row': lead.get('row') or ''})
+        print('sent', n, lead.get('src', 'own'), lead['email'], flush=True)
+        if n < allowed and mixed: time.sleep(random.randint(*GAP))
     try: s.quit()
     except Exception: pass
     print('DONE sent', n, flush=True)
