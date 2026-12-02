@@ -227,17 +227,40 @@ def pick_email(x):
         if not best or rank < best[0]: best = (rank, e, t)
     return best
 
+def osm_rows(done):
+    """OpenStreetMap list, refreshed weekly into data/osm_targets.csv."""
+    f = D + 'osm_targets.csv'
+    st = D + 'osm_stamp.txt'     # git checkout resets file times, so keep the fetch time in a file
+    last = float(open(st).read().strip() or 0) if os.path.exists(st) else 0
+    fresh = os.path.exists(f) and time.time() - last < 7 * 86400
+    if not fresh:
+        try:
+            got = P.osm_fetch()
+            if got:
+                with open(f, 'w', newline='') as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(got[0].keys())); w.writeheader(); w.writerows(got)
+                open(st, 'w').write(str(time.time()))
+                print('osm: fetched', len(got), 'places', flush=True)
+        except Exception as e: print('osm fetch failed', e, flush=True)
+    if not os.path.exists(f): return []
+    rows = [r for r in csv.DictReader(open(f)) if r['npi'] not in done and not P.BAD.search(r['org_name'])]
+    print('osm: unchecked places left', len(rows), flush=True)
+    return rows
+
 def find_leads(n_orgs):
     cur = json.load(open(D + 'cursor.json'))
     rows = list(csv.DictReader(open(D + 'npi_targets.csv')))
     done = set(cur['done_npis'])
     rows = [r for r in rows if r['npi'] not in done and not P.BAD.search(r['org_name'])]
+    osm = osm_rows(done)
+    take = osm[:int(os.environ.get('OSM_PER_RUN', 80))]     # OSM rows know their site: no search needed
     states = sorted({r['state'] for r in rows}); by = {s: [r for r in rows if r['state'] == s] for s in states}
     sel, i = [], cur['state_idx']
     while len(sel) < n_orgs and any(by.values()):
         s = states[i % len(states)]; i += 1; sel += by[s][:3]; by[s] = by[s][3:]
     if len(rows) - len(sel) < 1500: alert(f'Lead list running low: about {len(rows) - len(sel)} NPI practices left to check. Add more to data/npi_targets.csv.')
     if not sel: alert('Lead list is empty. No new practices to check.'); return []
+    sel = take + sel
     cur['state_idx'] = i % max(1, len(states))
     found, dead_sites = [], []
     with cf.ThreadPoolExecutor(40) as ex:
