@@ -37,10 +37,54 @@ def emails(h):
     t=H.unescape(h)
     es=set(EM.findall(t))|set(cfdecode(h))
     return {e.strip('.').lower() for e in es if not JUNK.search(e) and len(e)<60}
-def probe(row):
+
+# ---------- web search fallback: when the name guess finds no site, ask Groq's web search for the practice's own domain ----------
+import os, time as _t, urllib.parse as _U, threading
+SKIP=re.compile(r'facebook|instagram|linkedin|twitter|x\.com|youtube|yelp|psychologytoday|healthgrades|zocdoc|webmd|vitals\.com|npi|opencorporates|bizapedia|mapquest|yellowpages|bbb\.org|indeed|glassdoor|wikipedia|doximity|sharecare|goodtherapy|therapyden|headway|helloalma|rula|growtherapy|zencare|\.gov$|findhelp|samhsa|betterhelp|talkspace|ratemds|lookup|directory',re.I)
+SEARCH={'queries':0,'hits':0,'limited':False,'max':int(os.environ.get('SEARCH_MAX',15))}
+_LOCK=threading.Lock()
+def search_domain(row):
+    key=os.environ.get('GROQ_API_KEY','')
+    with _LOCK:
+        if SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']: return None
+        SEARCH['queries']+=1
+        prompt=('Search the web for the official website of this US mental health practice: "%s", %s, %s (phone %s). '
+                'Reply with only its own website domain (like example.com). Not a directory, listing or social site. If you cannot find its own site, reply NONE.')%(row['org_name'],row['city'].title(),row['state'],row['phone'])
+        for tries in range(3):
+            try:
+                r=requests.post('https://api.groq.com/openai/v1/chat/completions',headers={'Authorization':'Bearer '+key} if key else {},
+                    json={'model':'openai/gpt-oss-20b','tools':[{'type':'browser_search'}],'max_tokens':800,'messages':[{'role':'user','content':prompt}]},timeout=60)
+            except Exception: _t.sleep(5); continue
+            if r.status_code==429:
+                w=float(r.headers.get('retry-after') or 20)
+                if w>90 or 'per day' in r.text.lower(): SEARCH['limited']=True; return None
+                _t.sleep(w+1); continue
+            if r.status_code!=200: return None
+            txt=(r.json()['choices'][0]['message'].get('content') or '').strip().lower()
+            m=re.search(r'([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|us|health|care|clinic|co|info|biz|life|center|services|io))\b',txt)
+            if not m or 'none' in txt[:6]: return None
+            d=m.group(1).replace('www.','')
+            if SKIP.search(d): return None
+            return d
+        return None
+
+def probe(row, use_search=True):
     doms,core=slugs(row['org_name'])
+    tried=set()
+    for attempt in (0,1):
+        if attempt==1:
+            if not use_search: return None
+            d=search_domain(row)
+            if not d or d in tried: return None
+            doms=[d]
+        r=_probe_doms(row,doms,core,tried)
+        if r: r['via']='search' if attempt else 'guess'; return r
+    return None
+
+def _probe_doms(row,doms,core,tried):
     phone=re.sub(r'\D','',row['phone'] or '')[-10:]
     for d in doms:
+        tried.add(d)
         u,h=get('https://'+d)
         if not h: u,h=get('http://www.'+d)
         if not h: continue
@@ -48,7 +92,7 @@ def probe(row):
         dig=re.sub(r'\D','',txt)
         toks=[c for c in core if len(c)>3]
         hit=sum(1 for c in toks if c in txt)
-        ok_name = toks and hit>=max(1,len(toks)-1)
+        ok_name = bool(toks) and hit>=max(1,len(toks)-1)
         ok_loc = (phone and phone in dig) or (row['city'].lower() in txt)
         health = re.search(r'psychiatr|mental|therap|counsel|behavioral|recovery|addiction|wellness',txt)
         if not (ok_name and health and (ok_loc)): continue

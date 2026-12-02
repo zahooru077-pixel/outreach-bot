@@ -19,7 +19,7 @@ PK = datetime.timezone(datetime.timedelta(hours=5))
 D = 'data/'
 T0 = time.time()
 BUDGET = int(os.environ.get('BUDGET_MIN', 36)) * 60   # stop sending before GitHub's job timeout
-GROQ_MODELS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant']
+GROQ_MODELS = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b']
 FATAL = []
 
 def alert(msg):
@@ -103,7 +103,9 @@ subject: max 9 words, clearly asks if they'd work with you on their billing, men
                     headers={'Authorization': 'Bearer ' + GROQ},
                     json={'model': model, 'temperature': 0.5, 'response_format': {'type': 'json_object'},
                           'messages': [{'role': 'user', 'content': prompt}]})
-                if r.status_code == 429: time.sleep(20); continue
+                if r.status_code == 429:
+                    if 'per day' in r.text.lower() or float(r.headers.get('retry-after') or 0) > 90: break   # daily quota -> next model
+                    time.sleep(20); continue
                 if r.status_code in (400, 404) and 'model' in r.text.lower(): break      # model retired -> next model
                 if r.status_code == 401: alert('Groq key rejected (401). Replace GROQ_API_KEY in GitHub secrets.'); return 'DEAD'
                 if r.status_code >= 500: time.sleep(10); continue
@@ -174,7 +176,7 @@ def find_leads(n_orgs):
                       'contact': (x['official'] or '').title(), 'title': x['title'] or ''})
     cur['done_npis'] += [r['npi'] for r in sel if r['npi'] not in keep_for_later]
     json.dump(cur, open(D + 'cursor.json', 'w'))
-    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), flush=True)
+    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), 'web searches', P.SEARCH['queries'], 'search quota hit' if P.SEARCH['limited'] else '', flush=True)
     return leads
 
 # ---------- Gmail sync: never email anyone already emailed from this inbox (drip, manual, or bot) ----------
@@ -270,8 +272,8 @@ def main():
     queue = [q for q in queue if q.get('email') and q.get('version') in vers and hsh(q['email']) not in sent]
     save_state()
     if not allowed: return
-    if len(queue) < 60:
-        try: queue += find_leads(int(os.environ.get('PROBE_N', 150)))
+    if len(queue) < 60 or os.environ.get('FORCE_PROBE'):
+        try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 150))) + queue
         except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
         save_state()
     if not queue: alert('No leads in the queue to send.'); return
