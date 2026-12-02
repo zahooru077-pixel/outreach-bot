@@ -8,6 +8,9 @@ on:
       per_run:
         description: 'Emails this run'
         default: '25'
+      probe:
+        description: 'Practices to check for new leads now (0 = normal)'
+        default: '0'
 concurrency: { group: outreach, cancel-in-progress: false }
 permissions: { contents: write }
 jobs:
@@ -27,6 +30,7 @@ jobs:
           SHEET_WEBHOOK: ${{ secrets.SHEET_WEBHOOK }}
           SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
           PER_RUN: ${{ inputs.per_run || '25' }}
+          FORCE_PROBE: ${{ inputs.probe != '0' && inputs.probe || '' }}
           FORCE_OFF: ${{ github.event_name == 'schedule' && vars.PAUSED || '' }}
       - if: always()
         run: |
