@@ -46,39 +46,141 @@ SEARCH={'queries':0,'hits':0,'limited':False,'max':int(os.environ.get('SEARCH_MA
 SMODELS=[('groq/compound-mini',None),('openai/gpt-oss-20b',[{'type':'browser_search'}]),('groq/compound',None),('openai/gpt-oss-120b',[{'type':'browser_search'}])]
 DEAD_MODELS=set()
 _LOCK=threading.Lock()
-def search_domain(row):
+_DLOCK=threading.Lock()
+GSEARCH={'queries':0,'max':int(os.environ.get('GEMINI_MAX',25)),'dead':False}
+DSEARCH={'queries':0,'max':int(os.environ.get('DDG_MAX',40)),'dead':False,'fails':0}
+GMODELS=['gemini-3.5-flash-lite','gemini-flash-latest']
+DOM_RE=re.compile(r'([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|us|health|care|clinic|co|info|biz|life|center|services|io))\b')
+def _prompt(row):
+    return ('Search the web for the official website of this US mental health practice: "%s", %s, %s (phone %s). '
+            'Reply with only its own website domain (like example.com). Not a directory, listing or social site. If you cannot find its own site, reply NONE.')%(row['org_name'],row['city'].title(),row['state'],row['phone'])
+def _pick(txt):
+    txt=(txt or '').strip().lower()
+    if not txt or 'none' in txt[:6]: return None
+    for m in DOM_RE.finditer(txt):
+        d=m.group(1).replace('www.','')
+        if not SKIP.search(d): return d
+    return None
+
+def gemini_domain(row):
+    """Gemini free tier with Google Search grounding (about 500 searches a day)."""
+    key=os.environ.get('GEMINI_API_KEY','')
+    if not key or os.environ.get('GEMINI_SEARCH')!='1': return 'skip'   # free tier has no Google Search for new keys; turn on if billing is enabled
+    with _LOCK:
+        if GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max']: return 'skip'
+        GSEARCH['queries']+=1
+    body={'contents':[{'parts':[{'text':_prompt(row)}]}],'tools':[{'google_search':{}}]}
+    for model in GMODELS:
+        for tries in range(2):
+            try:
+                r=requests.post('https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent'%model,
+                                headers={'x-goog-api-key':key},json=body,timeout=60)
+            except Exception: _t.sleep(3); continue
+            if r.status_code==429:
+                if 'per day' in r.text.lower() or 'PerDay' in r.text: break
+                _t.sleep(15); continue
+            if r.status_code!=200: break
+            try:
+                parts=r.json()['candidates'][0]['content']['parts']
+                txt=' '.join(p.get('text','') for p in parts)
+            except Exception: return None
+            return _pick(txt)
+    with _LOCK: GSEARCH['dead']=True
+    return 'skip'
+
+def ddg_domain(row):
+    """Free DuckDuckGo HTML search, no key. Takes the first result that is not a directory."""
+    with _LOCK:
+        if DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']: return 'skip'
+        DSEARCH['queries']+=1
+    q='"%s" %s %s'%(row['org_name'],row['city'].title(),row['state'])
+    with _DLOCK:   # one DuckDuckGo request at a time, spaced out, so it doesn't block us
+      _t.sleep(2)
+      try:
+        r=requests.post('https://html.duckduckgo.com/html/',data={'q':q},timeout=25,
+                        headers={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'})
+      except Exception: r=None
+    if r is None or r.status_code!=200 or 'result__a' not in r.text:
+        with _LOCK:
+            DSEARCH['fails']+=1
+            if DSEARCH['fails']>=4: DSEARCH['dead']=True
+        return 'skip'
+    for href in re.findall(r'class="result__a"[^>]*href="([^"]+)"',r.text)[:6]:
+        href=H.unescape(href)
+        m=re.search(r'uddg=([^&]+)',href)
+        if m: href=_U.unquote(m.group(1))
+        host=_U.urlparse(href).netloc.lower().replace('www.','')
+        if host and not SKIP.search(host) and not host.endswith('.gov'): return host
+    return None
+
+def groq_domain(row):
     key=os.environ.get('GROQ_API_KEY','')
     with _LOCK:
-        if SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']: return None
+        if SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']: return 'skip'
         SEARCH['queries']+=1
-        prompt=('Search the web for the official website of this US mental health practice: "%s", %s, %s (phone %s). '
-                'Reply with only its own website domain (like example.com). Not a directory, listing or social site. If you cannot find its own site, reply NONE.')%(row['org_name'],row['city'].title(),row['state'],row['phone'])
+    r=None
+    for model,tools in SMODELS:
+        if model in DEAD_MODELS: continue
+        body={'model':model,'max_tokens':800,'messages':[{'role':'user','content':_prompt(row)}]}
+        if tools: body['tools']=tools
+        for tries in range(3):
+            try:
+                r=requests.post('https://api.groq.com/openai/v1/chat/completions',headers={'Authorization':'Bearer '+key} if key else {},json=body,timeout=60)
+            except Exception: r=None; _t.sleep(5); continue
+            if r.status_code==429:
+                w=float(r.headers.get('retry-after') or 20)
+                if w>90 or 'per day' in r.text.lower(): DEAD_MODELS.add(model); r=None; break
+                _t.sleep(w+1); continue
+            break
+        if r is not None and r.status_code==200: break
+        if r is not None and r.status_code in (400,404): DEAD_MODELS.add(model)
         r=None
-        for model,tools in SMODELS:
-            if model in DEAD_MODELS: continue
-            body={'model':model,'max_tokens':800,'messages':[{'role':'user','content':prompt}]}
-            if tools: body['tools']=tools
-            for tries in range(3):
-                try:
-                    r=requests.post('https://api.groq.com/openai/v1/chat/completions',headers={'Authorization':'Bearer '+key} if key else {},json=body,timeout=60)
-                except Exception: r=None; _t.sleep(5); continue
-                if r.status_code==429:
-                    w=float(r.headers.get('retry-after') or 20)
-                    if w>90 or 'per day' in r.text.lower(): DEAD_MODELS.add(model); r=None; break
-                    _t.sleep(w+1); continue
-                break
-            if r is not None and r.status_code==200: break
-            if r is not None and r.status_code in (400,404): DEAD_MODELS.add(model)
-            r=None
-        if r is None:
-            if len(DEAD_MODELS)>=len(SMODELS): SEARCH['limited']=True
-            return None
-        txt=(r.json()['choices'][0]['message'].get('content') or '').strip().lower()
-        m=re.search(r'([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|us|health|care|clinic|co|info|biz|life|center|services|io))\b',txt)
-        if not m or 'none' in txt[:6]: return None
-        d=m.group(1).replace('www.','')
-        if SKIP.search(d): return None
-        return d
+    if r is None:
+        if len(DEAD_MODELS)>=len(SMODELS): SEARCH['limited']=True
+        return 'skip'
+    return _pick(r.json()['choices'][0]['message'].get('content'))
+
+BSEARCH={'queries':0,'max':int(os.environ.get('BING_MAX',60)),'dead':False,'fails':0}
+_BLOCK=threading.Lock()
+def bing_domain(row):
+    """Free Bing results page, no key (works from US servers like GitHub's)."""
+    with _LOCK:
+        if BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']: return 'skip'
+        BSEARCH['queries']+=1
+    q='%s %s %s'%(row['org_name'],row['city'].title(),row['state'])
+    with _BLOCK:
+        _t.sleep(1.5)
+        try:
+            r=requests.get('https://www.bing.com/search',params={'q':q,'cc':'US','mkt':'en-US','setlang':'en-US'},timeout=25,
+                           headers={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36','Accept-Language':'en-US,en;q=0.9'})
+        except Exception: r=None
+    if r is None or r.status_code!=200 or 'b_algo' not in r.text:
+        with _LOCK:
+            BSEARCH['fails']+=1
+            if BSEARCH['fails']>=4: BSEARCH['dead']=True
+        return 'skip'
+    core=[c for c in slugs(row['org_name'])[1] if len(c)>3]
+    for c in re.findall(r'<cite>([^<]+)',r.text)[:8]:
+        host=_U.urlparse(H.unescape(c).split(' ')[0]).netloc.lower().replace('www.','')
+        if not host or SKIP.search(host) or host.endswith('.gov'): continue
+        if core and not any(k[:5] in host.replace('-','') for k in core): continue   # domain should look like the practice name
+        return host
+    return None
+
+def search_domain(row):
+    """Try every search source in turn: Gemini (Google), then DuckDuckGo, then Groq. 'skip' means that source is out for now."""
+    for fn in (gemini_domain, bing_domain, ddg_domain, groq_domain):
+        d=fn(row)
+        if d=='skip': continue
+        if d:
+            with _LOCK: SEARCH['hits']+=1
+            row['_src']=fn.__name__.split('_')[0]
+            return d
+        # source answered "not found": still let the next source try once
+    with _LOCK:
+        if (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']):
+            SEARCH['limited']=True
+    return None
 
 def probe(row, use_search=True):
     doms,core=slugs(row['org_name'])
