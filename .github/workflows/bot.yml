@@ -13,12 +13,12 @@ permissions: { contents: write }
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: pip install requests urllib3
+      - run: for i in 1 2 3; do pip install requests urllib3 && break || sleep 15; done
       - run: python bot.py
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
@@ -31,5 +31,6 @@ jobs:
       - if: always()
         run: |
           git config user.name bot; git config user.email bot@users.noreply.github.com
+          date -u +%FT%TZ > data/heartbeat.txt
           git add data; git commit -m "run $(date -u +%FT%H%M)" || true
-          git pull --rebase && git push
+          for i in 1 2 3 4 5; do git pull --rebase -X theirs && git push && break; sleep $((i*10)); done
