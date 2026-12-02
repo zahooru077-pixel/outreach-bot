@@ -11,6 +11,9 @@ on:
       probe:
         description: 'Practices to check for new leads now (0 = normal)'
         default: '0'
+      dry_run:
+        description: '1 = do everything except send (test)'
+        default: '0'
 concurrency: { group: outreach, cancel-in-progress: false }
 permissions: { contents: write }
 jobs:
@@ -37,7 +40,8 @@ jobs:
           SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
           PER_RUN: ${{ inputs.per_run || '25' }}
           FORCE_PROBE: ${{ inputs.probe != '0' && inputs.probe || '' }}
-          FORCE_OFF: ${{ github.event_name == 'schedule' && vars.PAUSED || '' }}
+          FORCE_OFF: ${{ vars.PAUSED }}
+          DRY_RUN: ${{ inputs.dry_run || '0' }}
       - if: always()
         run: |
           git config user.name bot; git config user.email bot@users.noreply.github.com
