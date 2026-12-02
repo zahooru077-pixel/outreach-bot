@@ -78,7 +78,13 @@ SUBJ = {'A': ['Would you be open to working with me on your billing?', 'Question
         'B': ['Would you be open to working with me on your psychiatry billing?', 'Question about your psychiatry billing'],
         'C': ['Would you be open to working with me on your billing?', 'Taking insurance billing off your plate']}
 
+def fix_caps(t):
+    # NPI names arrive in ALL CAPS ("ACCESS TO PSYCHIATRY, INC."): soften runs of 2+ capital words, keep lone acronyms (IOP, HIPAA)
+    t = re.sub(r',?\s*\b(LLC|PLLC|INC|LTD|CORP)\b\.?', '', str(t))
+    return re.sub(r"\b[A-Z][A-Z'&]+(?:[ ]+[A-Z][A-Z'&]+)+\b", lambda m: m.group(0).title(), t)
+
 def build(lead):
+    lead['line'] = fix_caps(lead.get('line', '')); lead['subject'] = fix_caps(lead.get('subject') or '')
     body = vers[lead['version']]
     body = body.replace(OPEN[0], random.choice(OPEN), 1).replace(ASK[0], random.choice(ASK), 1)
     parts = body.split('\n\n'); parts.insert(1, lead['line'].strip()); body = '\n\n'.join(parts)
