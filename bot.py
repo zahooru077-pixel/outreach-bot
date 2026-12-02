@@ -227,6 +227,58 @@ def pick_email(x):
         if not best or rank < best[0]: best = (rank, e, t)
     return best
 
+# ---------- NPI self-refresh: keeps adding new mental health orgs from the free NPI Registry API ----------
+NPI_TAX = ['Counselor', 'Mental Health', 'Psychiatry', 'Behavioral Health', 'Psychiatric', 'Substance', 'Addiction']
+NPI_OK = re.compile(r'psychiatr|mental health|counselor|behavioral health|substance|addiction|psych/mental', re.I)
+US_STATES = 'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC'.split()
+def npi_type(t):
+    t = t.lower()
+    if 'residential' in t: return 'Residential'
+    if 'substance' in t or 'addiction' in t: return 'SUD program'
+    if 'nurse practitioner' in t: return 'PMHNP'
+    if 'psychiatr' in t: return 'Psychiatry'
+    if 'clinic' in t: return 'MH clinic'
+    if 'behavioral' in t: return 'BH agency'
+    return 'Counseling practice'
+def npi_refresh(calls=None):
+    """Each run walks a few more (state, taxonomy, page) slots of the NPI Registry and appends orgs not seen before.
+    It cycles forever, so newly registered practices keep showing up."""
+    calls = calls or int(os.environ.get('NPI_REFRESH_CALLS', 25))
+    f = D + 'npi_targets.csv'; cf = D + 'npi_refresh.json'
+    rows = list(csv.DictReader(open(f))); have = {r['npi'] for r in rows}; fields = list(rows[0].keys())
+    cur = json.load(open(cf)) if os.path.exists(cf) else {'s': 0, 't': 0, 'skip': 0}
+    added = []
+    for _ in range(calls):
+        st, tx = US_STATES[cur['s'] % len(US_STATES)], NPI_TAX[cur['t'] % len(NPI_TAX)]
+        try:
+            r = requests.get('https://npiregistry.cms.hhs.gov/api/', timeout=30, params={'version': '2.1', 'enumeration_type': 'NPI-2',
+                             'taxonomy_description': tx, 'state': st, 'limit': 200, 'skip': cur['skip']})
+            res = r.json().get('results', []) if r.status_code == 200 else []
+        except Exception: res = []
+        for x in res:
+            n = str(x.get('number')); bsc = x.get('basic', {})
+            tax = next((t for t in x.get('taxonomies', []) if t.get('primary')), (x.get('taxonomies') or [{}])[0])
+            if n in have or not NPI_OK.search(tax.get('desc') or '') or bsc.get('status', 'A') != 'A': continue
+            a = next((a for a in x.get('addresses', []) if a.get('address_purpose') == 'LOCATION'), (x.get('addresses') or [{}])[0])
+            if a.get('country_code', 'US') != 'US': continue
+            have.add(n)
+            added.append({'npi': n, 'org_name': bsc.get('organization_name', ''), 'state': a.get('state', ''), 'city': a.get('city', ''),
+                          'address': a.get('address_1', ''), 'zip': (a.get('postal_code') or '')[:5], 'phone': a.get('telephone_number', ''),
+                          'primary_taxonomy': tax.get('desc', ''),
+                          'authorized_official': ' '.join(filter(None, [bsc.get('authorized_official_first_name'), bsc.get('authorized_official_last_name')])),
+                          'official_title': (bsc.get('authorized_official_title_or_position') or '').lower(),
+                          'official_phone': bsc.get('authorized_official_telephone_number', ''), 'type': npi_type(tax.get('desc') or '')})
+        if len(res) == 200 and cur['skip'] < 1000: cur['skip'] += 200          # API allows skip up to 1000
+        else:
+            cur['skip'] = 0; cur['t'] += 1
+            if cur['t'] % len(NPI_TAX) == 0: cur['s'] += 1
+            if cur['s'] >= len(US_STATES) and cur['t'] % len(NPI_TAX) == 0: cur['s'] = 0; cur['loops'] = cur.get('loops', 0) + 1
+    if added:
+        with open(f, 'a', newline='') as fh:
+            w = csv.DictWriter(fh, fieldnames=fields, extrasaction='ignore'); w.writerows(added)
+    json.dump(cur, open(cf, 'w'))
+    print('npi refresh: added', len(added), 'new orgs; at', US_STATES[cur['s'] % len(US_STATES)], NPI_TAX[cur['t'] % len(NPI_TAX)], 'loop', cur.get('loops', 0), flush=True)
+
 def osm_rows(done):
     """OpenStreetMap list, refreshed weekly into data/osm_targets.csv."""
     f = D + 'osm_targets.csv'
@@ -387,6 +439,8 @@ def main():
     if not allowed: return
     # both sources every run: the bot's own finder (NPI list + web) keeps its queue topped up,
     # and the verified "Not sent" rows in the tracker are pulled fresh each run (never stored, so nothing goes stale)
+    try: npi_refresh()
+    except Exception as e: print('npi refresh failed', repr(e)[:150], flush=True)
     if len(queue) < 150 or os.environ.get('FORCE_PROBE'):
         try: queue = find_leads(int(os.environ.get('FORCE_PROBE') or os.environ.get('PROBE_N', 250))) + queue
         except Exception as e: alert('Lead finder crashed: ' + repr(e)[:200]); traceback.print_exc()
