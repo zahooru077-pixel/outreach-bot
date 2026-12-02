@@ -41,7 +41,10 @@ def emails(h):
 # ---------- web search fallback: when the name guess finds no site, ask Groq's web search for the practice's own domain ----------
 import os, time as _t, urllib.parse as _U, threading
 SKIP=re.compile(r'facebook|instagram|linkedin|twitter|x\.com|youtube|yelp|psychologytoday|healthgrades|zocdoc|webmd|vitals\.com|npi|opencorporates|bizapedia|mapquest|yellowpages|bbb\.org|indeed|glassdoor|wikipedia|doximity|sharecare|goodtherapy|therapyden|headway|helloalma|rula|growtherapy|zencare|\.gov$|findhelp|samhsa|betterhelp|talkspace|ratemds|lookup|directory',re.I)
-SEARCH={'queries':0,'hits':0,'limited':False,'max':int(os.environ.get('SEARCH_MAX',15))}
+SEARCH={'queries':0,'hits':0,'limited':False,'max':int(os.environ.get('SEARCH_MAX',25))}
+# each model has its own daily allowance on Groq's free tier, so when one runs out the next one is used
+SMODELS=[('groq/compound-mini',None),('openai/gpt-oss-20b',[{'type':'browser_search'}]),('groq/compound',None),('openai/gpt-oss-120b',[{'type':'browser_search'}])]
+DEAD_MODELS=set()
 _LOCK=threading.Lock()
 def search_domain(row):
     key=os.environ.get('GROQ_API_KEY','')
@@ -50,23 +53,32 @@ def search_domain(row):
         SEARCH['queries']+=1
         prompt=('Search the web for the official website of this US mental health practice: "%s", %s, %s (phone %s). '
                 'Reply with only its own website domain (like example.com). Not a directory, listing or social site. If you cannot find its own site, reply NONE.')%(row['org_name'],row['city'].title(),row['state'],row['phone'])
-        for tries in range(3):
-            try:
-                r=requests.post('https://api.groq.com/openai/v1/chat/completions',headers={'Authorization':'Bearer '+key} if key else {},
-                    json={'model':'openai/gpt-oss-20b','tools':[{'type':'browser_search'}],'max_tokens':800,'messages':[{'role':'user','content':prompt}]},timeout=60)
-            except Exception: _t.sleep(5); continue
-            if r.status_code==429:
-                w=float(r.headers.get('retry-after') or 20)
-                if w>90 or 'per day' in r.text.lower(): SEARCH['limited']=True; return None
-                _t.sleep(w+1); continue
-            if r.status_code!=200: return None
-            txt=(r.json()['choices'][0]['message'].get('content') or '').strip().lower()
-            m=re.search(r'([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|us|health|care|clinic|co|info|biz|life|center|services|io))\b',txt)
-            if not m or 'none' in txt[:6]: return None
-            d=m.group(1).replace('www.','')
-            if SKIP.search(d): return None
-            return d
-        return None
+        r=None
+        for model,tools in SMODELS:
+            if model in DEAD_MODELS: continue
+            body={'model':model,'max_tokens':800,'messages':[{'role':'user','content':prompt}]}
+            if tools: body['tools']=tools
+            for tries in range(3):
+                try:
+                    r=requests.post('https://api.groq.com/openai/v1/chat/completions',headers={'Authorization':'Bearer '+key} if key else {},json=body,timeout=60)
+                except Exception: r=None; _t.sleep(5); continue
+                if r.status_code==429:
+                    w=float(r.headers.get('retry-after') or 20)
+                    if w>90 or 'per day' in r.text.lower(): DEAD_MODELS.add(model); r=None; break
+                    _t.sleep(w+1); continue
+                break
+            if r is not None and r.status_code==200: break
+            if r is not None and r.status_code in (400,404): DEAD_MODELS.add(model)
+            r=None
+        if r is None:
+            if len(DEAD_MODELS)>=len(SMODELS): SEARCH['limited']=True
+            return None
+        txt=(r.json()['choices'][0]['message'].get('content') or '').strip().lower()
+        m=re.search(r'([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|us|health|care|clinic|co|info|biz|life|center|services|io))\b',txt)
+        if not m or 'none' in txt[:6]: return None
+        d=m.group(1).replace('www.','')
+        if SKIP.search(d): return None
+        return d
 
 def probe(row, use_search=True):
     doms,core=slugs(row['org_name'])
