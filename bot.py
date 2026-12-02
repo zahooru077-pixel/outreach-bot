@@ -265,7 +265,7 @@ def find_leads(n_orgs):
                       'contact': (x['official'] or '').title(), 'title': x['title'] or ''})
     cur['done_npis'] += [r['npi'] for r in sel if r['npi'] not in keep_for_later]
     json.dump(cur, open(D + 'cursor.json', 'w'))
-    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), 'web searches gemini/bing/ddg/groq', P.GSEARCH['queries'], P.BSEARCH['queries'], P.DSEARCH['queries'], P.SEARCH['queries'], 'domains found', P.SEARCH['hits'], 'search quota hit' if P.SEARCH['limited'] else '', flush=True)
+    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), 'web searches tavily/jina/bing/ddg/groq', P.TSEARCH['queries'], P.JSEARCH['queries'], P.BSEARCH['queries'], P.DSEARCH['queries'], P.SEARCH['queries'], 'domains found', P.SEARCH['hits'], 'search quota hit' if P.SEARCH['limited'] else '', flush=True)
     return leads
 
 # ---------- Gmail sync: never email anyone already emailed from this inbox (drip, manual, or bot) ----------
