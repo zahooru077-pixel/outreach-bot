@@ -167,9 +167,57 @@ def bing_domain(row):
         return host
     return None
 
+TSEARCH={'queries':0,'max':int(os.environ.get('TAVILY_MAX',30)),'dead':False}
+JSEARCH={'queries':0,'max':int(os.environ.get('JINA_MAX',30)),'dead':False}
+def _best_host(urls,row):
+    core=[c for c in slugs(row['org_name'])[1] if len(c)>3]
+    hosts=[]
+    for u in urls:
+        h=_U.urlparse(u).netloc.lower().replace('www.','')
+        if h and not SKIP.search(h) and not h.endswith('.gov') and not re.search(r'npi|sobernation|lifestance|rehab|treatment-?centers|addictioncenter',h): hosts.append(h)
+    for h in hosts:
+        if core and any(k[:5] in h.replace('-','') for k in core): return h
+    return None
+
+def tavily_domain(row):
+    """Tavily free plan: 1,000 searches a month."""
+    key=os.environ.get('TAVILY_API_KEY','')
+    if not key: return 'skip'
+    with _LOCK:
+        if TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max']: return 'skip'
+        TSEARCH['queries']+=1
+    try:
+        r=requests.post('https://api.tavily.com/search',headers={'Authorization':'Bearer '+key},timeout=30,
+                        json={'query':'%s %s %s'%(row['org_name'],row['city'].title(),row['state']),'max_results':8,'search_depth':'basic'})
+    except Exception: return None
+    if r.status_code in (401,403,429,432,433):
+        with _LOCK: TSEARCH['dead']=True
+        return 'skip'
+    if r.status_code!=200: return None
+    return _best_host([x.get('url','') for x in r.json().get('results',[])],row)
+
+def jina_domain(row):
+    """Jina search: free token allowance."""
+    key=os.environ.get('JINA_API_KEY','')
+    if not key: return 'skip'
+    with _LOCK:
+        if JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max']: return 'skip'
+        JSEARCH['queries']+=1
+    try:
+        r=requests.get('https://s.jina.ai/',params={'q':'%s %s %s'%(row['org_name'],row['city'].title(),row['state'])},timeout=40,
+                       headers={'Authorization':'Bearer '+key,'Accept':'application/json','X-Respond-With':'no-content'})
+    except Exception: return None
+    if r.status_code in (401,402,403,429):
+        with _LOCK: JSEARCH['dead']=True
+        return 'skip'
+    if r.status_code!=200: return None
+    try: data=r.json().get('data') or []
+    except Exception: return None
+    return _best_host([x.get('url','') for x in data],row)
+
 def search_domain(row):
     """Try every search source in turn: Gemini (Google), then DuckDuckGo, then Groq. 'skip' means that source is out for now."""
-    for fn in (gemini_domain, bing_domain, ddg_domain, groq_domain):
+    for fn in (gemini_domain, tavily_domain, jina_domain, bing_domain, ddg_domain, groq_domain):
         d=fn(row)
         if d=='skip': continue
         if d:
@@ -178,7 +226,7 @@ def search_domain(row):
             return d
         # source answered "not found": still let the next source try once
     with _LOCK:
-        if (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']):
+        if (TSEARCH['dead'] or TSEARCH['queries']>=TSEARCH['max'] or not os.environ.get('TAVILY_API_KEY')) and (JSEARCH['dead'] or JSEARCH['queries']>=JSEARCH['max'] or not os.environ.get('JINA_API_KEY')) and (BSEARCH['dead'] or BSEARCH['queries']>=BSEARCH['max']) and (GSEARCH['dead'] or GSEARCH['queries']>=GSEARCH['max'] or os.environ.get('GEMINI_SEARCH')!='1') and (DSEARCH['dead'] or DSEARCH['queries']>=DSEARCH['max']) and (SEARCH['limited'] or SEARCH['queries']>=SEARCH['max']):
             SEARCH['limited']=True
     return None
 
