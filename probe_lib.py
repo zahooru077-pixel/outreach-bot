@@ -230,8 +230,30 @@ def search_domain(row):
             SEARCH['limited']=True
     return None
 
+# ---------- OpenStreetMap: US therapy/counseling/psychiatry places that list their own website (free, no key) ----------
+OSM_URLS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter']
+OSM_Q='[out:json][timeout:170];area["ISO3166-1"="US"][admin_level=2]->.us;(nwr["healthcare"~"psychotherapist|counselling|psychiatrist|rehabilitation"]["website"](area.us);nwr["healthcare:speciality"~"psychiatry|psychotherapy|addiction"]["website"](area.us););out tags center;'
+OSM_TYPE={'psychiatrist':'Psychiatry','psychotherapist':'Counseling practice','counselling':'Counseling practice','rehabilitation':'SUD program'}
+def osm_fetch():
+    for u in OSM_URLS:
+        try:
+            r=requests.post(u,data={'data':OSM_Q},timeout=200,headers={'User-Agent':'outreach-bot/1.0'})
+            if r.status_code==200: break
+        except Exception: r=None
+    else: return []
+    out=[]
+    for e in r.json().get('elements',[]):
+        t=e.get('tags',{}); w=t.get('website') or t.get('contact:website') or ''
+        d=_U.urlparse(w if '://' in w else 'https://'+w).netloc.lower().replace('www.','')
+        if not d or SKIP.search(d) or not t.get('name'): continue
+        out.append({'npi':'osm:%s%s'%(e['type'][0],e['id']),'org_name':t['name'],'city':(t.get('addr:city') or '').upper(),'state':t.get('addr:state') or '',
+                    'phone':t.get('phone') or t.get('contact:phone') or '','type':OSM_TYPE.get(t.get('healthcare'),'Counseling practice'),
+                    'authorized_official':'','official_title':'','site':d,'email':t.get('email') or t.get('contact:email') or ''})
+    return out
+
 def probe(row, use_search=True):
     doms,core=slugs(row['org_name'])
+    if row.get('site'): doms=[row['site']]+[d for d in doms if d!=row['site']]   # OSM rows already know their website
     tried=set()
     for attempt in (0,1):
         if attempt==1:
