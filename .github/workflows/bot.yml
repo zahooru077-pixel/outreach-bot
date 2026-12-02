@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+        with: { ref: main }   # latest main, not the commit at queue time, so a queued run never overwrites the previous run's leads
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: for i in 1 2 3; do pip install requests urllib3 && break || sleep 15; done
