@@ -121,7 +121,38 @@ subject: max 9 words, a plain question asking if they'd be open to working with 
                 return line, subj
             except Exception as e:
                 print('groq err', model, e, flush=True); time.sleep(5)
-    return 'QUOTA' if quota_hits else None
+    if quota_hits:
+        g = gemini_write(prompt)          # Groq out for today: Gemini (free) writes the line instead
+        return g if g != 'QUOTA' else 'QUOTA'
+    return None
+
+GEMINI = os.environ.get('GEMINI_API_KEY', '')
+GEMINI_DEAD = []
+def gemini_write(prompt):
+    if not GEMINI or GEMINI_DEAD: return 'QUOTA'
+    for model in ('gemini-3.5-flash-lite', 'gemini-flash-lite-latest'):
+        for _ in range(2):
+            try:
+                r = requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent', timeout=60,
+                    headers={'x-goog-api-key': GEMINI},
+                    json={'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.5}})
+                if r.status_code == 429:
+                    if 'per day' in r.text.lower() or 'PerDay' in r.text: break
+                    time.sleep(15); continue
+                if r.status_code != 200: break
+                txt = ''.join(p.get('text', '') for p in r.json()['candidates'][0]['content']['parts'])
+                j = json.loads(txt)
+                if not j.get('fit'): return None
+                line, subj = str(j['line']).strip(), str(j['subject']).strip()
+                subj = re.sub(r'\s*[\u2013\u2014:]\s*', ', ', subj).strip(' ,')
+                if re.search(r'\b(we|us|our)\b', subj, re.I): subj = ''
+                line = line.translate({0x2010: '-', 0x2011: '-', 0x2012: '-', 0x2013: '-', 0x2014: ', ', 0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"', 0xa0: ' '})
+                if BANNED.search(line) or (subj and BANNED.search(subj)) or len(line) > 260 or not line: return None
+                return line, subj
+            except Exception as e:
+                print('gemini err', model, e, flush=True); time.sleep(3)
+    GEMINI_DEAD.append(1)
+    return 'QUOTA'
 
 def clean_name(n):
     n = re.sub(r'\s*\([^)]*\)', '', str(n))
@@ -234,7 +265,7 @@ def find_leads(n_orgs):
                       'contact': (x['official'] or '').title(), 'title': x['title'] or ''})
     cur['done_npis'] += [r['npi'] for r in sel if r['npi'] not in keep_for_later]
     json.dump(cur, open(D + 'cursor.json', 'w'))
-    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), 'web searches', P.SEARCH['queries'], 'search quota hit' if P.SEARCH['limited'] else '', flush=True)
+    print('probed', len(sel), 'sites with email', len(found), 'new leads', len(leads), 'web searches gemini/bing/ddg/groq', P.GSEARCH['queries'], P.BSEARCH['queries'], P.DSEARCH['queries'], P.SEARCH['queries'], 'domains found', P.SEARCH['hits'], 'search quota hit' if P.SEARCH['limited'] else '', flush=True)
     return leads
 
 # ---------- Gmail sync: never email anyone already emailed from this inbox (drip, manual, or bot) ----------
