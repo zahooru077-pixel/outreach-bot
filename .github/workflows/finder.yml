@@ -1,0 +1,39 @@
+name: finder
+on:
+  schedule:
+    - cron: '20 3-12 * * *'   # hourly 08:20-17:20 PKT, outside the sending window: finds and queues leads, sends nothing
+  workflow_dispatch:
+concurrency: { group: outreach, cancel-in-progress: false }
+permissions: { contents: write }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: for i in 1 2 3; do pip install requests urllib3 && break || sleep 15; done
+      - run: python bot.py
+        env:
+          FIND_ONLY: '1'
+          PROBE_N: '900'
+          PROBE_CAP_MIN: '35'
+          WRITE_CAP_MIN: '45'
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MAX: '40'
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          TAVILY_MAX: '20'
+          JINA_MAX: '40'
+          SHEET_WEBHOOK: ${{ secrets.SHEET_WEBHOOK }}
+          SHEET_SECRET: ${{ secrets.SHEET_SECRET }}
+          FORCE_OFF: ${{ vars.PAUSED }}
+      - if: always()
+        run: |
+          git config user.name bot; git config user.email bot@users.noreply.github.com
+          git add data; git commit -m "find $(date -u +%FT%H%M)" || true
+          for i in 1 2 3 4 5; do git pull --rebase -X theirs && git push && break; sleep $((i*10)); done
