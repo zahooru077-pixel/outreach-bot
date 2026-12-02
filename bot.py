@@ -8,7 +8,7 @@ import requests
 import probe_lib as P
 
 PER_RUN = int(os.environ.get('PER_RUN', 25))
-DAILY_CAP = int(os.environ.get('DAILY_CAP', 400))
+DAILY_CAP = int(os.environ.get('DAILY_CAP', 200))
 GAP = (45, 75)                      # seconds between emails
 FROM = os.environ.get('GMAIL_USER', 'zahooru077@gmail.com')
 APP_PW = os.environ.get('GMAIL_APP_PASSWORD', '').replace(' ', '')
