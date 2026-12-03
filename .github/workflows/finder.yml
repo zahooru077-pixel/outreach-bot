@@ -1,7 +1,7 @@
 name: finder
 on:
   schedule:
-    - cron: '20 3-12 * * *'   # hourly 08:20-17:20 PKT, outside the sending window: finds and queues leads, sends nothing
+    - cron: '5,35 3-12 * * *'   # every 30 min 08:05-17:35 PKT, outside the sending window: finds and queues leads, sends nothing
   workflow_dispatch:
 concurrency: { group: outreach, cancel-in-progress: false }
 permissions: { contents: write }
